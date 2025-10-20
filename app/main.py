@@ -1,22 +1,25 @@
 from fastapi import FastAPI
+from app.config import get_settings
+from app.api.v1.router import api_router
 
-# Create FastAPI app instance
+settings = get_settings()
+
+# Create FastAPI app
 app = FastAPI(
-    title="Receipt Scanner API",
-    description="AI-powered receipt scanning with GPT-4 Vision",
-    version="1.0.0"
+    title=settings.app_name,
+    description=settings.app_description,
+    version=settings.app_version
 )
 
-# Root endpoint
-@app.get("/")
-def read_root():
-    return {
-        "message": "Receipt Scanner API is running!",
-        "version": "1.0.0",
-        "status": "healthy"
-    }
+# Include API v1 router
+app.include_router(api_router, prefix="/api/v1")
 
-# Health check endpoint
-@app.get("/health")
-def health_check():
-    return {"status": "ok"}
+# Root redirect (optional - points to API docs)
+@app.get("/")
+def root():
+    return {
+        "message": "Receipt Scanner API",
+        "version": settings.app_version,
+        "docs": "/docs",
+        "health": "/api/v1/health"
+    }
