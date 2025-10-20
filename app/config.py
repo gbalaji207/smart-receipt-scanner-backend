@@ -9,6 +9,10 @@ class Settings(BaseSettings):
     app_name: str = "Receipt Scanner API"
     app_version: str = "1.0.0"
     app_description: str = "AI-powered receipt scanning with GPT-4 Vision"
+
+    # File Upload Settings
+    max_file_size: int = 5 * 1024 * 1024  # 5MB
+    allowed_extensions: set[str] = {"jpg", "jpeg", "png", "webp"}
     
     class Config:
         env_file = ".env"
