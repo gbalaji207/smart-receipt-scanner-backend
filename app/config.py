@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     max_file_size: int = 5 * 1024 * 1024  # 5MB
     allowed_extensions: set[str] = {"jpg", "jpeg", "png", "webp"}
     
+    # OpenAI Settings
+    openai_api_key: str
+    openai_model: str = "gpt-4-vision-preview"
+    openai_max_tokens: int = 500
+    
     class Config:
         env_file = ".env"
         case_sensitive = False
