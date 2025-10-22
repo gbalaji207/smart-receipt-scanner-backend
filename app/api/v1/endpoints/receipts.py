@@ -3,6 +3,7 @@ from app.services.image_service import ImageService
 from app.services.vision_service import VisionService
 from app.models.responses import UploadResponse
 from app.models.receipt import ReceiptExtractionResponse
+from app.models.errors import ImageValidationError
 
 router = APIRouter()
 image_service = ImageService()
@@ -25,7 +26,15 @@ async def upload_receipt(file: UploadFile = File(...)):
             message="File uploaded successfully",
             file_info=file_info
         )
-        
+
+    except ImageValidationError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_type": e.error_type.value,
+                "message": e.message
+            }
+        )        
     except HTTPException:
         raise
     except Exception as e:
@@ -53,16 +62,25 @@ async def extract_receipt(file: UploadFile = File(...)):
         image_bytes = await file.read()
         
         # Extract receipt data using Vision API
-        receipt_data, tokens_used, processing_time = await vision_service.extract_receipt_data(image_bytes)
+        receipt_data, tokens_used, processing_time, optimization_info = await vision_service.extract_receipt_data(image_bytes)
         
         return ReceiptExtractionResponse(
             success=True,
             message="Receipt data extracted successfully",
             receipt_data=receipt_data,
             tokens_used=tokens_used,
-            processing_time_ms=processing_time
+            processing_time_ms=processing_time,
+            optimization_info=optimization_info
         )
-        
+
+    except ImageValidationError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_type": e.error_type.value,
+                "message": e.message
+            }
+        )
     except HTTPException:
         raise
     except Exception as e:

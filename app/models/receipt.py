@@ -20,8 +20,9 @@ class ReceiptData(BaseModel):
     items: list[ReceiptItem] = Field(default_factory=list, description="List of items purchased")
     payment_method: Optional[str] = Field(None, description="Payment method (cash, card, etc.)")
     category: Optional[str] = Field(None, description="Receipt category (food, retail, gas, etc.)")
-    currency: Optional[str] = Field(default="USD", description="Currency code")
+    currency: Optional[str] = Field(None, description="Currency code")
     confidence: Optional[str] = Field(None, description="Extraction confidence level")
+    warnings: list[str] = Field(default_factory=list)
 
 class ReceiptExtractionResponse(BaseModel):
     """API response for receipt extraction"""
@@ -30,3 +31,4 @@ class ReceiptExtractionResponse(BaseModel):
     receipt_data: Optional[ReceiptData] = None
     tokens_used: Optional[int] = None
     processing_time_ms: Optional[int] = None
+    optimization_info: Optional[dict] = None

@@ -1,163 +1,159 @@
 import base64
 import json
 import time
-from io import BytesIO
-from typing import Optional
 from openai import OpenAI
-from PIL import Image
 from fastapi import HTTPException
 from app.config import get_settings
-from app.models.receipt import ReceiptData, ReceiptItem
+from app.models.receipt import ReceiptData
+from app.services.image_service import ImageService
+from app.models.errors import ImageValidationError, ErrorType
+from app.prompts.receipt_extraction import RECEIPT_EXTRACTION_PROMPT
+from app.utils.openai_error_handler import handle_openai_errors
 
 settings = get_settings()
 
 class VisionService:
     """Service for GPT-4 Vision API operations"""
-    
+
     def __init__(self):
         self.client = OpenAI(api_key=settings.openai_api_key)
+        self.image_service = ImageService()
     
     def _encode_image(self, image_bytes: bytes) -> str:
         """Convert image bytes to base64 string"""
         return base64.b64encode(image_bytes).decode('utf-8')
     
-    def _optimize_image(self, image_bytes: bytes) -> bytes:
+    def _validate_receipt_data(self, receipt_data: ReceiptData) -> list[str]:
         """
-        Optimize image for Vision API:
-        - Resize if too large (max 2000px on longest side)
-        - Convert to RGB if needed
-        - Compress to reduce tokens/cost
+        Validate receipt math and return warnings.
+        
+        Raises ImageValidationError if validation fails.
         """
-        try:
-            image = Image.open(BytesIO(image_bytes))
-            
-            # Convert to RGB if necessary (removes alpha channel)
-            if image.mode in ('RGBA', 'LA', 'P'):
-                image = image.convert('RGB')
-            
-            # Resize if too large
-            max_dimension = 2000
-            if max(image.size) > max_dimension:
-                ratio = max_dimension / max(image.size)
-                new_size = tuple(int(dim * ratio) for dim in image.size)
-                image = image.resize(new_size, Image.Resampling.LANCZOS)
-            
-            # Save optimized image to bytes
-            output = BytesIO()
-            image.save(output, format='JPEG', quality=85, optimize=True)
-            return output.getvalue()
-            
-        except Exception as e:
-            # If optimization fails, return original
-            return image_bytes
-    
-    def _create_extraction_prompt(self) -> str:
-        """Create the prompt for receipt extraction"""
-        return """Analyze this receipt image and extract structured data.
+        warnings = []
 
-Extract the following information:
-- merchant_name: Store or restaurant name
-- date: Transaction date (YYYY-MM-DD format)
-- time: Transaction time (HH:MM format)
-- total: Total amount paid
-- subtotal: Subtotal before tax
-- tax: Tax amount
-- items: List of purchased items with name, quantity, unit_price, total_price
-- payment_method: How payment was made (cash, card, etc.)
-- category: Receipt type (food, retail, gas, groceries, restaurant, etc.)
-- currency: Currency code (default USD)
-- confidence: Your confidence level (high/medium/low)
+        # Check confidence level
+        if receipt_data.confidence == "low":
+            raise ImageValidationError(
+                error_type=ErrorType.UNCLEAR_RECEIPT,
+                message="Receipt image is unclear or not a valid receipt"
+            )
+        
+        # Validate at least some key data extracted
+        if not any([
+            receipt_data.merchant_name,
+            receipt_data.total,
+            receipt_data.items
+        ]):
+            raise ImageValidationError(
+                error_type=ErrorType.UNCLEAR_RECEIPT,
+                message="Unable to extract meaningful data from image"
+            )
+        
+        # Validate total vs subtotal + tax (if all present)
+        if receipt_data.total and receipt_data.subtotal and receipt_data.tax:
+            expected_total = receipt_data.subtotal + receipt_data.tax
+            # Allow 0.99 variance for rounding
+            if abs(receipt_data.total - expected_total) > 0.99:
+                warnings.append(
+                f"Math mismatch: total ({receipt_data.total}) != "
+                f"subtotal ({receipt_data.subtotal}) + tax ({receipt_data.tax}) "
+                f"= {expected_total:.2f} (diff: {difference:.2f})"
+                )
+        
+        # Validate: items sum ≈ subtotal
+        if receipt_data.items and receipt_data.subtotal is not None:
+            items_sum = sum(
+                item.total_price 
+                for item in receipt_data.items 
+                if item.total_price is not None
+            )
+            
+            if items_sum > 0:
+                difference = abs(receipt_data.subtotal - items_sum)
+                if difference > 0.99:
+                    warnings.append(
+                        f"Items mismatch: items sum ({items_sum:.2f}) != "
+                        f"subtotal ({receipt_data.subtotal})"
+                    )
 
-Return ONLY valid JSON in this exact format:
-{
-  "merchant_name": "string",
-  "date": "YYYY-MM-DD",
-  "time": "HH:MM",
-  "total": 0.00,
-  "subtotal": 0.00,
-  "tax": 0.00,
-  "items": [
-    {
-      "name": "string",
-      "quantity": 1,
-      "unit_price": 0.00,
-      "total_price": 0.00
-    }
-  ],
-  "payment_method": "string",
-  "category": "string",
-  "currency": "USD",
-  "confidence": "high"
-}
-
-If any field is not visible or unclear, use null. Be accurate and precise."""
-    
+    @handle_openai_errors    
     async def extract_receipt_data(self, image_bytes: bytes) -> tuple[ReceiptData, int, int]:
         """
         Extract structured data from receipt image using GPT-4 Vision.
         
         Returns:
-            tuple: (ReceiptData, tokens_used, processing_time_ms)
+            tuple: (ReceiptData, tokens_used, processing_time_ms, optimization_info)
         """
         start_time = time.time()
         
-        try:
-            # Optimize image
-            optimized_bytes = self._optimize_image(image_bytes)
-            base64_image = self._encode_image(optimized_bytes)
-            
-            # Create the API request
-            response = self.client.chat.completions.create(
-                model="gpt-4.1-mini",
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": self._create_extraction_prompt()
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/jpeg;base64,{base64_image}",
-                                    "detail": "high"  # high/low/auto
-                                }
+        # Optimize image
+        optimized_bytes, optimization_info = self.image_service.optimize_image(
+            image_bytes=image_bytes,
+            max_dimension=settings.vision_max_dimension,
+            quality=settings.vision_jpeg_quality,
+            output_format=settings.vision_output_format
+        )
+        base64_image = self._encode_image(optimized_bytes)
+        
+        # Create the API request
+        response = self.client.chat.completions.create(
+            model=settings.openai_model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": RECEIPT_EXTRACTION_PROMPT
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/jpeg;base64,{base64_image}",
+                                "detail": "high"  # high/low/auto
                             }
-                        ]
-                    }
-                ],
-                max_tokens=1000,
-                temperature=0.1  # Low temperature for consistent extraction
-            )
-            
-            # Extract response
-            content = response.choices[0].message.content
-            tokens_used = response.usage.total_tokens
-            
-            # Parse JSON response
-            # Remove markdown code blocks if present
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
-            
+                        }
+                    ]
+                }
+            ],
+            max_tokens=settings.openai_max_tokens,
+            temperature=settings.openai_temperature
+        )
+        
+        # Extract response
+        content = response.choices[0].message.content
+        tokens_used = response.usage.total_tokens
+        
+        # Parse JSON response
+        # Remove markdown code blocks if present
+        if "```json" in content:
+            content = content.split("```json")[1].split("```")[0].strip()
+        elif "```" in content:
+            content = content.split("```")[1].split("```")[0].strip()
+        
+        try:
             receipt_dict = json.loads(content)
-            
-            # Convert to Pydantic model
-            receipt_data = ReceiptData(**receipt_dict)
-            
-            processing_time = int((time.time() - start_time) * 1000)
-            
-            return receipt_data, tokens_used, processing_time
-            
-        except json.JSONDecodeError as e:
+        except json.JSONDecodeError:
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to parse receipt data: {str(e)}"
+                detail="Failed to process receipt data. Please try again."
             )
-        except Exception as e:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Vision API error: {str(e)}"
-            )
+        
+        receipt_data = ReceiptData(**receipt_dict)
+
+        # BACKEND VALIDATION
+        backend_warnings = self._validate_receipt_data(receipt_data)
+        receipt_data.warnings = backend_warnings
+        
+        # UPDATE CONFIDENCE based on backend validation
+        if not backend_warnings and receipt_data.confidence == "medium":
+            # Model flagged as medium, but math is correct
+            # Check if all required fields are present
+            if (receipt_data.merchant_name and 
+                receipt_data.date and 
+                receipt_data.total):
+                receipt_data.confidence = "high"
+        
+        processing_time = int((time.time() - start_time) * 1000)
+        
+        return receipt_data, tokens_used, processing_time, optimization_info
